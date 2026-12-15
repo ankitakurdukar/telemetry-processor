@@ -1,0 +1,8 @@
+{
+  "Records": [
+    {
+      "messageId": "local-1",
+      "body": "{\"version\":\"1.0\",\"creationTime\":1723046351000,\"siteId\":\"site123\",\"deviceId\":\"device123\",\"temperature\":{\"celsius\":25,\"fahrenheit\":77}}"
+    }
+  ]
+}

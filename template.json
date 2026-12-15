@@ -2,7 +2,6 @@
   "AWSTemplateFormatVersion": "2010-09-09",
   "Transform": "AWS::Serverless-2016-10-31",
   "Description": "Telemetry Processor",
-
   "Resources": {
     "TelemetryTable": {
       "Type": "AWS::DynamoDB::Table",
@@ -12,19 +11,39 @@
           {
             "AttributeName": "siteId",
             "AttributeType": "S"
+          },
+          {
+            "AttributeName": "timestamp",
+            "AttributeType": "S"
           }
         ],
-        "KeySchema": [{ "AttributeName": "siteId", "KeyType": "HASH" }],
-        "ProvisionedThroughput": {
-          "ReadCapacityUnits": 2,
-          "WriteCapacityUnits": 2
-        }
+        "KeySchema": [
+          {
+            "AttributeName": "siteId",
+            "KeyType": "HASH"
+          },
+          {
+            "AttributeName": "timestamp",
+            "KeyType": "RANGE"
+          }
+        ],
+        "BillingMode": "PAY_PER_REQUEST"
       }
     },
     "TelemetryQueue": {
       "Type": "AWS::SQS::Queue",
       "Properties": {
-        "QueueName": "TelemetryQueue"
+        "QueueName": "TelemetryQueue",
+        "RedrivePolicy": {
+          "deadLetterTargetArn": {
+            "Fn::GetAtt": [
+              "TelemetryDLQ",
+              "Arn"
+            ]
+          },
+          "maxReceiveCount": 3
+        },
+        "VisibilityTimeout": 60
       }
     },
     "TelemetryDLQ": {
@@ -36,13 +55,14 @@
     "TelemetryProcessorFunction": {
       "Type": "AWS::Serverless::Function",
       "Properties": {
-        "CodeUri": "src/",
+        "CodeUri": "dist/",
         "Handler": "telemetryProcessor.handler",
-        "Runtime": "nodejs18.x",
+        "Runtime": "nodejs22.x",
         "Environment": {
           "Variables": {
-            "DYNAMO_DB_TABLE": { "Ref": "TelemetryTable" },
-            "DLQ_URL": { "Fn::GetAtt": ["TelemetryDLQ", "QueueUrl"] }
+            "DYNAMO_DB_TABLE": {
+              "Ref": "TelemetryTable"
+            }
           }
         },
         "Events": {
@@ -50,31 +70,28 @@
             "Type": "SQS",
             "Properties": {
               "Queue": {
-                "Fn::GetAtt": ["TelemetryQueue", "Arn"]
-              }
+                "Fn::GetAtt": [
+                  "TelemetryQueue",
+                  "Arn"
+                ]
+              },
+              "BatchSize": 10,
+              "FunctionResponseTypes": [
+                "ReportBatchItemFailures"
+              ]
             }
           }
         },
         "Policies": [
           {
-            "DynamoDBCrudPolicy": {
+            "DynamoDBWritePolicy": {
               "TableName": {
                 "Ref": "TelemetryTable"
               }
             }
-          },
-          {
-            "Statement": [
-              {
-                "Effect": "Allow",
-                "Action": ["sqs:SendMessage"],
-                "Resource": {
-                  "Fn:GetAtt": ["TelemetryDLQ", "Arn"]
-                }
-              }
-            ]
           }
-        ]
+        ],
+        "Timeout": 30
       }
     },
     "ApiGateway": {
@@ -88,15 +105,78 @@
               "post": {
                 "x-amazon-apigateway-integration": {
                   "uri": {
-                    "Fn::Sub": "arn:aws:apigateway:${AWS::Region}:sqs:path/${TelemetryQueue}"
+                    "Fn::Sub": "arn:aws:apigateway:${AWS::Region}:sqs:path/${AWS::AccountId}/${TelemetryQueue.QueueName}"
                   },
                   "httpMethod": "POST",
-                  "type": "aws_proxy"
+                  "type": "aws",
+                  "requestParameters": {
+                    "integration.request.header.Content-Type": "'application/x-www-form-urlencoded'"
+                  },
+                  "requestTemplates": {
+                    "application/json": "Action=SendMessage&MessageBody=$util.urlEncode($input.body)"
+                  },
+                  "credentials": {
+                    "Fn::GetAtt": [
+                      "ApiGatewaySqsRole",
+                      "Arn"
+                    ]
+                  },
+                  "passthroughBehavior": "never",
+                  "responses": {
+                    "default": {
+                      "statusCode": "202",
+                      "responseTemplates": {
+                        "application/json": "{\"accepted\": true}"
+                      }
+                    }
+                  }
+                },
+                "responses": {
+                  "202": {
+                    "description": "Telemetry accepted for processing"
+                  }
                 }
               }
             }
           }
         }
+      }
+    },
+    "ApiGatewaySqsRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "apigateway.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "SendToTelemetryQueue",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "sqs:SendMessage",
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "TelemetryQueue",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ]
       }
     }
   },
@@ -104,7 +184,7 @@
     "ApiEndpoint": {
       "Description": "Public access Endpoint",
       "Value": {
-        "Fn::Sub": "https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/test/telemetry"
+        "Fn::Sub": "https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/test/telemetry/{siteId}"
       }
     }
   }

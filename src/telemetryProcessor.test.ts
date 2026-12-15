@@ -1,108 +1,82 @@
-const AWSMock = require("aws-sdk-mock");
-const AwsSdk = require("aws-sdk");
-const { SQSEvent } = require("aws-lambda");
-let handler: any;
+import type { SQSEvent, SQSRecord } from "aws-lambda";
+import { createHandler, parseTelemetry, toItem } from "./telemetryProcessor";
 
-AWSMock.setSDKInstance(AwsSdk);
+const validBody = {
+  version: "1.0",
+  creationTime: 1723046351000,
+  siteId: "site123",
+  deviceId: "device123",
+  temperature: { celsius: 25, fahrenheit: 77 },
+};
 
-describe("Telemetry Processor", () => {
-  beforeAll(() => {
-    // Mock DynamoDB put operation
-    AWSMock.mock(
-      "DynamoDB.DocumentClient",
-      "put",
-      (params: any, callback: any) => {
-        callback(null, {}); // Simulate successful put operation
-      },
-    );
+function record(messageId: string, body: unknown): SQSRecord {
+  return {
+    messageId,
+    receiptHandle: "handle",
+    body: typeof body === "string" ? body : JSON.stringify(body),
+    attributes: {} as SQSRecord["attributes"],
+    messageAttributes: {},
+    md5OfBody: "md5",
+    eventSource: "aws:sqs",
+    eventSourceARN: "arn:aws:sqs:eu-central-1:000000000000:TelemetryQueue",
+    awsRegion: "eu-central-1",
+  };
+}
 
-    // Mock SQS sendMessage operation
-    AWSMock.mock("SQS", "sendMessage", (params: any, callback: any) => {
-      callback(undefined, {}); // Simulate successful sendMessage operation
-    });
+const event = (...records: SQSRecord[]): SQSEvent => ({ Records: records });
 
-    handler = require("./telemetryProcessor").handler;
+describe("parseTelemetry", () => {
+  it("accepts a valid message", () => {
+    expect(parseTelemetry(JSON.stringify(validBody)).siteId).toBe("site123");
   });
 
-  afterAll(() => {
-    // Restore all mocked AWS services
-    AWSMock.restore();
+  it("rejects malformed JSON", () => {
+    expect(() => parseTelemetry("{not json")).toThrow();
   });
 
-  it("should store telemetry data successfully", async () => {
-    const event = {
-      Records: [
-        {
-          messageId: "1",
-          receiptHandle: "string",
-          body: JSON.stringify({
-            version: "1.0",
-            creationTime: 1723046351000,
-            siteId: "site123",
-            deviceId: "device123",
-            temperature: {
-              celsius: 25,
-              fahrenheit: 77,
-            },
-          }),
-          attributes: {},
-          messageAttributes: {},
-          md5OfBody: "string",
-          eventSource: "aws:sqs",
-          eventSourceARN: "string",
-          awsRegion: "string",
-        },
-      ],
-    };
-
-    // Run the Lambda handler
-    await handler(event);
-
-    // Check that the DynamoDB put operation was called
-    /*  expect(
-      AWSMock.mockedMethods["DynamoDB.DocumentClient"]["put"]
-    ).toHaveBeenCalled(); */
+  it("rejects a message without siteId", () => {
+    expect(() => parseTelemetry(JSON.stringify({ ...validBody, siteId: undefined }))).toThrow("siteId");
   });
 
-  it("should send message to DLQ on failure", async () => {
-    // Remock the DynamoDB put operation to simulate a failure
-    AWSMock.remock(
-      "DynamoDB.DocumentClient",
-      "put",
-      (params: any, callback: any) => {
-        callback(new Error("DynamoDB error"), null); // Simulate failure in put operation
-      },
-    );
+  it("rejects a non-numeric creationTime", () => {
+    expect(() => parseTelemetry(JSON.stringify({ ...validBody, creationTime: "yesterday" }))).toThrow("creationTime");
+  });
+});
 
-    const event = {
-      Records: [
-        {
-          messageId: "1",
-          receiptHandle: "string",
-          body: JSON.stringify({
-            version: "1.0",
-            creationTime: 1723046351000,
-            siteId: "site123",
-            deviceId: "device123",
-            temperature: {
-              celsius: 25,
-              fahrenheit: 77,
-            },
-          }),
-          attributes: {},
-          messageAttributes: {},
-          md5OfBody: "string",
-          eventSource: "aws:sqs",
-          eventSourceARN: "string",
-          awsRegion: "string",
-        },
-      ],
-    };
+describe("toItem", () => {
+  it("adds an ISO time and a sort key that includes the device", () => {
+    const item = toItem(validBody);
+    expect(item.creationTimeISO).toBe("2024-08-07T15:59:11.000Z");
+    expect(item.timestamp).toBe("2024-08-07T15:59:11.000Z#device123");
+    expect(item.siteId).toBe("site123");
+  });
+});
 
-    // Run the Lambda handler
-    await handler(event);
+describe("handler", () => {
+  it("stores every valid message and reports no failures", async () => {
+    const saveItem = jest.fn().mockResolvedValue(undefined);
+    const result = await createHandler(saveItem)(event(record("1", validBody), record("2", validBody)));
 
-    // Check that the SQS sendMessage operation was called (DLQ)
-    // expect(AWSMock.mockedMethods["SQS"]["sendMessage"]).toHaveBeenCalled();
+    expect(saveItem).toHaveBeenCalledTimes(2);
+    expect(result.batchItemFailures).toEqual([]);
+  });
+
+  it("reports only the failed message when DynamoDB rejects one write", async () => {
+    const saveItem = jest
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("ProvisionedThroughputExceededException"));
+
+    const result = await createHandler(saveItem)(event(record("1", validBody), record("2", validBody)));
+
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: "2" }]);
+  });
+
+  it("reports a malformed message without failing the rest of the batch", async () => {
+    const saveItem = jest.fn().mockResolvedValue(undefined);
+    const result = await createHandler(saveItem)(event(record("bad", "{not json"), record("good", validBody)));
+
+    expect(saveItem).toHaveBeenCalledTimes(1);
+    expect(result.batchItemFailures).toEqual([{ itemIdentifier: "bad" }]);
   });
 });
